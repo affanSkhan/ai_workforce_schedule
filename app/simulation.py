@@ -14,218 +14,177 @@ SHIFTS = ("M", "E", "N")
 SHIFT_LABELS = {"M": "Morning", "E": "Evening", "N": "Night"}
 SHIFT_MULT = {"M": 0.85, "E": 1.0, "N": 0.45}
 WEEKDAY_MULT = [0.92, 0.95, 0.98, 1.00, 1.10, 1.18, 1.12]
+FEATURE_COLUMNS = ["weekday", "shift_index", "is_holiday", "is_event", "lag_7", "lag_14", "mean_7", "mean_28"]
 
 
 def generate_workload_history(seed: int = 2026, days: int = 730) -> pd.DataFrame:
-    """Reproducible synthetic workload model described by the research paper."""
+    """Generate the paper's reproducible synthetic workload history."""
     rng = np.random.default_rng(seed)
-    rows = []
-    start_date = pd.Timestamp("2024-01-01")
     holidays = set(rng.choice(np.arange(days), size=12, replace=False).tolist())
     remaining = np.array([d for d in range(days) if d not in holidays])
     events = set(rng.choice(remaining, size=20, replace=False).tolist())
+    start_date = pd.Timestamp("2024-01-01")
+    rows = []
     for day in range(days):
         date = start_date + pd.Timedelta(days=day)
-        for shift_idx, shift in enumerate(SHIFTS):
-            seasonal = 1 + 0.12 * math.sin(2 * math.pi * day / 365.25)
-            trend = 1 + 0.00008 * day
-            event_mult = (1.25 if day in holidays else 1.0) * (1.15 if day in events else 1.0)
-            lam = 40 * SHIFT_MULT[shift] * WEEKDAY_MULT[date.dayofweek] * seasonal * trend * event_mult
-            poisson = rng.poisson(max(lam, 0.2))
+        for shift_index, shift in enumerate(SHIFTS):
+            seasonal = 1.0 + 0.12 * math.sin(2.0 * math.pi * day / 365.25)
+            trend = 1.0 + 0.00008 * day
+            event_multiplier = (1.25 if day in holidays else 1.0) * (1.15 if day in events else 1.0)
+            mean = 40.0 * SHIFT_MULT[shift] * WEEKDAY_MULT[date.dayofweek] * seasonal * trend * event_multiplier
+            poisson_value = rng.poisson(max(mean, 0.2))
             noise = rng.lognormal(mean=-0.5 * 0.05**2, sigma=0.05)
             rows.append({
-                "day": day,
-                "date": date.strftime("%Y-%m-%d"),
-                "weekday": int(date.dayofweek),
-                "shift": shift,
-                "shift_index": shift_idx,
-                "is_holiday": int(day in holidays),
-                "is_event": int(day in events),
-                "workload": float(poisson * noise),
+                "day": day, "date": date.strftime("%Y-%m-%d"), "weekday": int(date.dayofweek),
+                "shift": shift, "shift_index": shift_index, "is_holiday": int(day in holidays),
+                "is_event": int(day in events), "workload": float(poisson_value * noise),
             })
     history = pd.DataFrame(rows)
     for lag in (7, 14):
         history[f"lag_{lag}"] = history.groupby("shift")["workload"].shift(lag)
     for window in (7, 28):
-        history[f"mean_{window}"] = (
-            history.groupby("shift")["workload"]
-            .transform(lambda s: s.shift(1).rolling(window, min_periods=window).mean())
+        history[f"mean_{window}"] = history.groupby("shift")["workload"].transform(
+            lambda series: series.shift(1).rolling(window, min_periods=window).mean()
         )
-    history = history.dropna().reset_index(drop=True)
-    return history
+    return history.dropna().reset_index(drop=True)
 
 
 def generate_employees(n: int = 30, seed: int = 7) -> list[dict[str, Any]]:
     rng = np.random.default_rng(seed)
-    result = []
+    skilled_count = round(n / 3)
+    employees = []
     for i in range(n):
-        result.append({
-            "employee_id": f"EMP-{i+1:03d}",
-            "has_skill": int(i < round(n / 3)),
+        employees.append({
+            "employee_id": f"EMP-{i + 1:03d}",
+            "has_skill": int(i < skilled_count),
             "dislikes_nights": int(rng.random() < 0.30),
             "availability_seed": int(i * 71 + 301),
-            "regular_shift_allowance": 10,  # 5 shifts/week over a 14-day horizon
-            "overtime_max": 4,             # 2 shifts/week over a 14-day horizon
-            "hourly_cost": 100,
+            "regular_shift_allowance": 5,
+            "overtime_max": 2,
+            "regular_cost": 100,
             "overtime_cost": 150,
         })
-    return result
+    return employees
 
 
 def _feature_frame(history: pd.DataFrame) -> pd.DataFrame:
-    return history[[
-        "weekday", "shift_index", "is_holiday", "is_event",
-        "lag_7", "lag_14", "mean_7", "mean_28"
-    ]].astype(float)
+    return history[FEATURE_COLUMNS].astype(float)
 
 
-def forecast_models(history: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any], pd.DataFrame]:
-    # Paper split after lag features: days 28-519 train, 520-624 validation, 625-729 test.
+def forecast_models(history: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compare 5 forecasters on chronological train/validation/test ranges."""
     train = history[history.day <= 519]
-    val = history[(history.day >= 520) & (history.day <= 624)]
+    validation = history[(history.day >= 520) & (history.day <= 624)]
     test = history[(history.day >= 625) & (history.day <= 729)]
-    target = "workload"
     features = _feature_frame(history)
-    by_index = {idx: row for idx, row in zip(history.index, history.to_dict("records"))}
-    X_train = features.loc[train.index]
-    y_train = train[target].to_numpy()
-    X_val = features.loc[val.index]
-    y_val = val[target].to_numpy()
-    X_test = features.loc[test.index]
-    y_test = test[target].to_numpy()
 
-    candidates = {
-        "linear_regression": LinearRegression(),
-        "random_forest": RandomForestRegressor(
+    x_train, y_train = features.loc[train.index], train.workload.to_numpy()
+    x_val, y_val = features.loc[validation.index], validation.workload.to_numpy()
+    x_test, y_test = features.loc[test.index], test.workload.to_numpy()
+
+    predictions: dict[str, np.ndarray] = {
+        "Seasonal naive (lag-7)": test["lag_7"].to_numpy(),
+        "Moving average (7)": test["mean_7"].to_numpy(),
+    }
+    validation_rmse: dict[str, float | None] = {
+        "Seasonal naive (lag-7)": None,
+        "Moving average (7)": None,
+    }
+
+    factories = {
+        "Linear regression": lambda: LinearRegression(),
+        "Random forest": lambda: RandomForestRegressor(
             n_estimators=300, min_samples_leaf=3, random_state=2026, n_jobs=1
         ),
-        "gradient_boosting": GradientBoostingRegressor(
+        "Gradient boosting": lambda: GradientBoostingRegressor(
             n_estimators=300, max_depth=3, learning_rate=0.05,
             subsample=0.8, random_state=2026
         ),
     }
-    metrics: dict[str, Any] = {}
-    # Seasonal naive and moving-average baselines.
-    naive = test["lag_7"].to_numpy()
-    moving = test["mean_7"].to_numpy()
-    for name, pred in [("seasonal_naive", naive), ("moving_average", moving)]:
+
+    for name, factory in factories.items():
+        model = factory()
+        model.fit(x_train, y_train)
+        validation_prediction = model.predict(x_val)
+        validation_rmse[name] = float(np.sqrt(mean_squared_error(y_val, validation_prediction)))
+        # Fit for the hold-out report using training data only.
+        model.fit(x_train, y_train)
+        predictions[name] = model.predict(x_test)
+
+    metrics: dict[str, dict[str, float | None]] = {}
+    for name, prediction in predictions.items():
         metrics[name] = {
-            "model": None,
-            "metrics": {
-                "val_rmse": None,
-                "mae": float(mean_absolute_error(y_test, pred)),
-                "rmse": float(np.sqrt(mean_squared_error(y_test, pred))),
-                "mape": float(np.mean(np.abs((y_test - pred) / np.maximum(y_test, 1))) * 100),
-            },
-            "predictions": {(int(r.day), r.shift): float(p) for r, p in zip(test.itertuples(), pred)},
+            "val_rmse": validation_rmse[name],
+            "mae": float(mean_absolute_error(y_test, prediction)),
+            "rmse": float(np.sqrt(mean_squared_error(y_test, prediction))),
+            "mape": float(np.mean(np.abs((y_test - prediction) / np.maximum(y_test, 1.0))) * 100.0),
         }
-    best_name, best_model, best_val = None, None, float("inf")
-    # Select on chronological validation RMSE only, then refit on train+validation.
-    for name, model in candidates.items():
-        model.fit(X_train, y_train)
-        val_pred = model.predict(X_val)
-        score = float(np.sqrt(mean_squared_error(y_val, val_pred)))
-        if score < best_val:
-            best_name, best_model, best_val = name, model, score
-        metrics[name] = {
-            "model": model,
-            "metrics": {
-                "val_rmse": score,
-                "mae": None, "rmse": None, "mape": None
-            },
-            "predictions": {},
-        }
-    # For apples-to-apples display, each learned algorithm is fitted only on train for test metrics.
-    for name, model in candidates.items():
-        model.fit(X_train, y_train)
-        pred = model.predict(X_test)
-        metrics[name]["metrics"].update({
-            "mae": float(mean_absolute_error(y_test, pred)),
-            "rmse": float(np.sqrt(mean_squared_error(y_test, pred))),
-            "mape": float(np.mean(np.abs((y_test - pred) / np.maximum(y_test, 1))) * 100),
-        })
-        metrics[name]["predictions"] = {
-            (int(r.day), r.shift): float(p) for r, p in zip(test.itertuples(), pred)
-        }
-    # Refit selected model on training+validation for actual application predictions.
-    selected = candidates[best_name]
-    selected.fit(
-        pd.concat([X_train, X_val]),
-        np.concatenate([y_train, y_val]),
-    )
-    # Use selected fitted model as deployment forecaster, but return test-only prediction set.
-    metrics["gradient_boosting"]["selected"] = best_name == "gradient_boosting"
-    # Forecast metrics follow the paper's chosen gradient boosting configuration.
+
+    selected_name = min(factories, key=lambda name: float(validation_rmse[name]))
+    selected_model = factories[selected_name]()
+    selected_model.fit(pd.concat([x_train, x_val]), np.concatenate([y_train, y_val]))
+    models = {name: factory() for name, factory in factories.items()}
+    # Keep the model chosen by validation, trained through the validation period for forward use.
+    models[selected_name] = selected_model
+
     split = {
         "train_days": "28-519",
         "validation_days": "520-624",
         "test_days": "625-729",
-        "selected_model": best_name,
-        "validation_rmse": best_val,
+        "selected_model": selected_name,
+        "validation_rmse": float(validation_rmse[selected_name]),
     }
-    return metrics, split, features
+    return {"metrics": metrics, "models": models}, split
 
 
 def forecast_to_requirements(
     forecasts: dict[tuple[int, str], float],
-    employees: list[dict[str, Any]],
     safety_margin: float = 0.5,
+    sigma_hat: float = 6.97,
     capacity: float = 6.0,
     skilled_share: float = 0.25,
     skilled_capacity: float = 5.0,
 ) -> dict[tuple[int, str], dict[str, Any]]:
-    # Paper uses validation residual std 6.97. Compute a conservative stable default here.
-    sigma_hat = 6.97
-    out = {}
+    requirements = {}
     for (day, shift), workload in forecasts.items():
-        adjusted = max(0.0, workload + safety_margin * sigma_hat)
-        required = int(math.ceil(adjusted / capacity))
-        skilled = min(required, int(math.ceil(adjusted * skilled_share / skilled_capacity)))
-        out[(day, shift)] = {
+        adjusted_workload = max(0.0, float(workload) + safety_margin * sigma_hat)
+        required = int(math.ceil(adjusted_workload / capacity))
+        skilled_required = min(required, int(math.ceil(adjusted_workload * skilled_share / skilled_capacity)))
+        requirements[(day, shift)] = {
             "required": required,
-            "skilled_required": skilled,
+            "skilled_required": skilled_required,
             "forecast_workload": float(workload),
         }
-    return out
+    return requirements
 
 
 def build_template_requirements(
-    history: pd.DataFrame,
-    start: int,
-    horizon: int,
-    safety_margin: float = 0.5,
+    history: pd.DataFrame, start: int, horizon: int, safety_margin: float = 0.5
 ) -> dict[tuple[int, str], dict[str, Any]]:
-    trainval = history[(history.day <= 624)]
-    output = {}
-    sigma_hat = 6.97
+    train_validation = history[history.day <= 624]
+    requirements = {}
     for day in range(start, start + horizon):
         weekday = int((pd.Timestamp("2024-01-01") + pd.Timedelta(days=day)).dayofweek)
         for shift in SHIFTS:
-            cell = trainval[(trainval.weekday == weekday) & (trainval.shift == shift)].workload
-            mean = float(cell.mean())
-            std = float(cell.std())
-            adjusted = max(0, mean + safety_margin * std)
+            values = train_validation[
+                (train_validation.weekday == weekday) & (train_validation.shift == shift)
+            ].workload
+            mean_value = float(values.mean())
+            std_value = float(values.std())
+            adjusted = max(0.0, mean_value + safety_margin * std_value)
             required = int(math.ceil(adjusted / 6.0))
-            skilled = min(required, int(math.ceil(adjusted * .25 / 5.0)))
-            output[(day, shift)] = {
+            skilled_required = min(required, int(math.ceil(adjusted * 0.25 / 5.0)))
+            requirements[(day, shift)] = {
                 "required": required,
-                "skilled_required": skilled,
-                "forecast_workload": mean,
+                "skilled_required": skilled_required,
+                "forecast_workload": mean_value,
             }
-    return output
+    return requirements
 
 
-def make_window_data(
-    history: pd.DataFrame,
-    start: int,
-    horizon: int,
-) -> dict[tuple[int, str], float]:
-    return {
-        (int(row.day), row.shift): float(row.workload)
-        for row in history[
-            (history.day >= start) & (history.day < start + horizon)
-        ].itertuples()
-    }
+def make_window_data(history: pd.DataFrame, start: int, horizon: int) -> dict[tuple[int, str], float]:
+    rows = history[(history.day >= start) & (history.day < start + horizon)]
+    return {(int(row.day), row.shift): float(row.workload) for row in rows.itertuples()}
 
 
 def _availability(employee: dict[str, Any], day: int) -> int:
@@ -233,14 +192,9 @@ def _availability(employee: dict[str, Any], day: int) -> int:
     return int(rng.random() >= 0.10)
 
 
-def _allowed(employee: dict[str, Any], day: int, shift: str) -> bool:
-    if not _availability(employee, day):
-        return False
-    return True
-
-
-def _target_staff_for_actual(actual: float) -> int:
-    return int(math.ceil(actual / 6.0))
+def _jain(values: list[int]) -> float:
+    denominator = len(values) * sum(value * value for value in values)
+    return 1.0 if denominator == 0 else float(sum(values) ** 2 / denominator)
 
 
 def schedule_window(
@@ -251,132 +205,179 @@ def schedule_window(
     seed: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     keys = sorted(requirements)
-    days = sorted({d for d, _ in keys})
-    # If horizon is a multiple of seven (paper uses 14), ensure per-week hour accounting.
+    days = sorted({day for day, _ in keys})
     model = cp_model.CpModel()
-    assign: dict[tuple[int, int, str], cp_model.IntVar] = {}
-    overtime: dict[tuple[int, int], cp_model.IntVar] = {}
-    shortage: dict[tuple[int, str], cp_model.IntVar] = {}
-    skilled_shortage: dict[tuple[int, str], cp_model.IntVar] = {}
+    assignments: dict[tuple[int, int, str], Any] = {}
+    overtime: dict[tuple[int, int], Any] = {}
+    shortages: dict[tuple[int, str], Any] = {}
+    skilled_shortages: dict[tuple[int, str], Any] = {}
 
-    for e_idx, employee in enumerate(employees):
+    for employee_index, employee in enumerate(employees):
         for day in days:
             for shift in SHIFTS:
-                var = model.NewBoolVar(f"x_{e_idx}_{day}_{shift}")
-                assign[(e_idx, day, shift)] = var
-                if not _allowed(employee, day, shift):
-                    model.Add(var == 0)
-            model.Add(sum(assign[(e_idx, day, s)] for s in SHIFTS) <= 1)
-    # 11-hour rest: Evening -> Morning, Night -> Morning and Night -> Evening forbidden.
-    forbidden = [("E", "M"), ("N", "M"), ("N", "E")]
-    for e_idx in range(len(employees)):
+                variable = model.NewBoolVar(f"x_{employee_index}_{day}_{shift}")
+                assignments[(employee_index, day, shift)] = variable
+                if not _availability(employee, day):
+                    model.Add(variable == 0)
+            model.Add(sum(assignments[(employee_index, day, shift)] for shift in SHIFTS) <= 1)
+
+    # At least 11 hours' rest between 8-hour shifts: forbid E->M, N->M, N->E.
+    for employee_index in range(len(employees)):
         for day in days[:-1]:
-            for previous, following in forbidden:
-                model.Add(assign[(e_idx, day, previous)] + assign[(e_idx, day + 1, following)] <= 1)
-
-    for day, shift in keys:
-        req = requirements[(day, shift)]
-        total = sum(assign[(e, day, shift)] for e in range(len(employees)))
-        skilled_total = sum(
-            assign[(e, day, shift)] for e, emp in enumerate(employees) if emp["has_skill"]
-        )
-        shortage[(day, shift)] = model.NewIntVar(0, len(employees), f"u_{day}_{shift}")
-        skilled_shortage[(day, shift)] = model.NewIntVar(0, len(employees), f"us_{day}_{shift}")
-        model.Add(total + shortage[(day, shift)] >= int(req["required"]))
-        model.Add(skilled_total + skilled_shortage[(day, shift)] >= int(req["skilled_required"]))
-
-    # Contract allowance 5 per 7 days + max 2 overtime per 7 days.
-    for e_idx, emp in enumerate(employees):
-        for week_start in range(days[0], days[-1] + 1, 7):
-            week_days = [d for d in days if week_start <= d < week_start + 7]
-            worked = sum(assign[(e_idx, d, s)] for d in week_days for s in SHIFTS)
-            ot = model.NewIntVar(0, int(emp["overtime_max"] / 2), f"ot_{e_idx}_{week_start}")
-            overtime[(e_idx, week_start)] = ot
-            model.Add(worked <= 5 + ot)
-            model.Add(ot <= 2)
-        # At most 6 consecutive working days.
-        for i in range(max(0, len(days) - 6)):
-            window = days[i:i+7]
-            if len(window) == 7:
+            if day + 1 not in days:
+                continue
+            for previous, following in (("E", "M"), ("N", "M"), ("N", "E")):
                 model.Add(
-                    sum(assign[(e_idx, d, s)] for d in window for s in SHIFTS) <= 6
+                    assignments[(employee_index, day, previous)]
+                    + assignments[(employee_index, day + 1, following)] <= 1
                 )
 
-    employee_total = []
-    for e_idx in range(len(employees)):
-        total = model.NewIntVar(0, len(days), f"total_{e_idx}")
-        model.Add(
-            total == sum(assign[(e_idx, d, s)] for d in days for s in SHIFTS)
+    for day, shift in keys:
+        requirement = requirements[(day, shift)]
+        total = sum(assignments[(index, day, shift)] for index in range(len(employees)))
+        qualified = sum(
+            assignments[(index, day, shift)]
+            for index, employee in enumerate(employees) if employee["has_skill"]
         )
-        employee_total.append(total)
-    max_total = model.NewIntVar(0, len(days), "max_total")
-    min_total = model.NewIntVar(0, len(days), "min_total")
-    model.AddMaxEquality(max_total, employee_total)
-    model.AddMinEquality(min_total, employee_total)
+        shortages[(day, shift)] = model.NewIntVar(0, len(employees), f"shortage_{day}_{shift}")
+        skilled_shortages[(day, shift)] = model.NewIntVar(0, len(employees), f"skill_shortage_{day}_{shift}")
+        model.Add(total + shortages[(day, shift)] >= int(requirement["required"]))
+        model.Add(qualified + skilled_shortages[(day, shift)] >= int(requirement["skilled_required"]))
 
-    regular_cost = 100
-    overtime_premium = 50
-    shortage_cost = 400
-    night_penalty = 5
-    objective_terms = [
-        regular_cost * var for var in assign.values()
+    for employee_index, _employee in enumerate(employees):
+        for week_start in range(days[0], days[-1] + 1, 7):
+            week_days = [day for day in days if week_start <= day < week_start + 7]
+            worked = sum(
+                assignments[(employee_index, day, shift)]
+                for day in week_days for shift in SHIFTS
+            )
+            overtime_variable = model.NewIntVar(0, 2, f"overtime_{employee_index}_{week_start}")
+            overtime[(employee_index, week_start)] = overtime_variable
+            model.Add(worked <= 5 + overtime_variable)
+
+        # At most six consecutive working days.
+        for index in range(max(0, len(days) - 6)):
+            window = days[index:index + 7]
+            if len(window) == 7 and all(window[pos] + 1 == window[pos + 1] for pos in range(6)):
+                model.Add(
+                    sum(assignments[(employee_index, day, shift)]
+                        for day in window for shift in SHIFTS) <= 6
+                )
+
+    employee_totals = []
+    for employee_index in range(len(employees)):
+        total = model.NewIntVar(0, len(days), f"employee_total_{employee_index}")
+        model.Add(
+            total == sum(assignments[(employee_index, day, shift)]
+                         for day in days for shift in SHIFTS)
+        )
+        employee_totals.append(total)
+    maximum_total = model.NewIntVar(0, len(days), "maximum_total")
+    minimum_total = model.NewIntVar(0, len(days), "minimum_total")
+    model.AddMaxEquality(maximum_total, employee_totals)
+    model.AddMinEquality(minimum_total, employee_totals)
+
+    regular_cost = [100 * variable for variable in assignments.values()]
+    overtime_cost = [50 * variable for variable in overtime.values()]
+    shortage_cost = [400 * (shortages[key] + skilled_shortages[key]) for key in keys]
+    fairness_cost = [int(fairness_weight) * (maximum_total - minimum_total)]
+    night_preference_cost = [
+        5 * assignments[(employee_index, day, "N")]
+        for employee_index, employee in enumerate(employees)
+        if employee["dislikes_nights"] for day in days
     ]
-    objective_terms += [
-        overtime_premium * var for var in overtime.values()
-    ]
-    objective_terms += [
-        shortage_cost * (shortage[k] + skilled_shortage[k]) for k in keys
-    ]
-    objective_terms += [
-        int(fairness_weight) * (max_total - min_total),
-    ]
-    objective_terms += [
-        night_penalty * assign[(e_idx, day, "N")]
-        for e_idx, emp in enumerate(employees) if emp["dislikes_nights"]
-        for day in days
-    ]
-    model.Minimize(sum(objective_terms))
+    model.Minimize(sum(regular_cost + overtime_cost + shortage_cost + fairness_cost + night_preference_cost))
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 8.0
     solver.parameters.num_search_workers = 2
     solver.parameters.random_seed = seed
     status = solver.Solve(model)
-    status_name = solver.StatusName(status)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raise RuntimeError(f"CP-SAT could not produce a schedule: {status_name}")
+        raise RuntimeError(f"CP-SAT did not produce a schedule: {solver.StatusName(status)}")
+
     schedule = []
-    for e_idx, employee in enumerate(employees):
+    for employee_index, employee in enumerate(employees):
         for day in days:
             for shift in SHIFTS:
-                if solver.Value(assign[(e_idx, day, shift)]):
+                if solver.Value(assignments[(employee_index, day, shift)]):
                     schedule.append({
-                        "employee_id": employee["employee_id"],
-                        "day": int(day),
-                        "shift": shift,
-                        "shift_name": SHIFT_LABELS[shift],
-                        "has_skill": bool(employee["has_skill"]),
+                        "employee_id": employee["employee_id"], "day": int(day), "shift": shift,
+                        "shift_name": SHIFT_LABELS[shift], "has_skill": bool(employee["has_skill"]),
                     })
-    gap = None
-    if status == cp_model.OPTIMAL:
-        gap = 0.0
-    else:
-        bound = solver.BestObjectiveBound()
-        obj = solver.ObjectiveValue()
-        gap = max(0.0, (obj - bound) / max(abs(obj), 1))
+    objective = float(solver.ObjectiveValue())
+    best_bound = float(solver.BestObjectiveBound())
+    gap = 0.0 if status == cp_model.OPTIMAL else max(0.0, (objective - best_bound) / max(abs(objective), 1.0))
     return schedule, {
-        "status": status_name,
-        "objective": float(solver.ObjectiveValue()),
-        "best_bound": float(solver.BestObjectiveBound()),
-        "gap": gap,
-        "wall_time_seconds": float(solver.WallTime()),
+        "status": solver.StatusName(status), "objective": objective,
+        "best_bound": best_bound, "gap": gap, "wall_time_seconds": float(solver.WallTime()),
     }
 
 
-def _jain(values: list[int]) -> float:
-    if not values or sum(v*v for v in values) == 0:
-        return 1.0
-    return float(sum(values) ** 2 / (len(values) * sum(v*v for v in values)))
+def greedy_schedule(
+    employees: list[dict[str, Any]],
+    requirements: dict[tuple[int, str], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministic specialist-first, least-loaded greedy baseline."""
+    schedule: list[dict[str, Any]] = []
+    used_per_day: set[tuple[str, int]] = set()
+    selected_shift: dict[tuple[str, int], str] = {}
+    loads = {employee["employee_id"]: 0 for employee in employees}
+    for (day, shift), requirement in sorted(requirements.items()):
+        assignments_needed = [
+            (True, int(requirement["skilled_required"])),
+            (False, int(requirement["required"] - requirement["skilled_required"])),
+        ]
+        for require_skill, count in assignments_needed:
+            for _ in range(max(0, count)):
+                candidates = []
+                for employee in employees:
+                    employee_id = employee["employee_id"]
+                    if require_skill and not employee["has_skill"]:
+                        continue
+                    if (employee_id, day) in used_per_day or not _availability(employee, day):
+                        continue
+                    previous_shift = selected_shift.get((employee_id, day - 1))
+                    if (previous_shift, shift) in {("E", "M"), ("N", "M"), ("N", "E")}:
+                        continue
+                    week_start = day - day % 7
+                    week_count = sum(
+                        1 for row in schedule
+                        if row["employee_id"] == employee_id and week_start <= row["day"] < week_start + 7
+                    )
+                    if week_count >= 7:  # 5 regular + max 2 overtime
+                        continue
+                    consecutive = 0
+                    for previous_day in range(day - 1, max(-1, day - 7), -1):
+                        if (employee_id, previous_day) in used_per_day:
+                            consecutive += 1
+                        else:
+                            break
+                    if consecutive >= 6:
+                        continue
+                    candidates.append(employee)
+                if not candidates:
+                    break
+                chosen = min(
+                    candidates,
+                    key=lambda employee: (
+                        loads[employee["employee_id"]],
+                        employee["dislikes_nights"] if shift == "N" else 0,
+                        employee["employee_id"],
+                    ),
+                )
+                employee_id = chosen["employee_id"]
+                schedule.append({
+                    "employee_id": employee_id, "day": int(day), "shift": shift,
+                    "shift_name": SHIFT_LABELS[shift], "has_skill": bool(chosen["has_skill"]),
+                })
+                used_per_day.add((employee_id, day))
+                selected_shift[(employee_id, day)] = shift
+                loads[employee_id] += 1
+    return schedule, {
+        "status": "HEURISTIC", "objective": None, "best_bound": None,
+        "gap": None, "wall_time_seconds": 0.0,
+    }
 
 
 def evaluate_schedule(
@@ -385,41 +386,43 @@ def evaluate_schedule(
     employees: list[dict[str, Any]],
     fairness_weight: int = 10,
 ) -> dict[str, Any]:
-    totals = {emp["employee_id"]: 0 for emp in employees}
-    by_key: dict[tuple[int, str], list[dict[str, Any]]] = {k: [] for k in actual}
+    totals = {employee["employee_id"]: 0 for employee in employees}
+    by_shift: dict[tuple[int, str], list[dict[str, Any]]] = {key: [] for key in actual}
     for row in schedule:
         totals[row["employee_id"]] += 1
-        by_key[(row["day"], row["shift"])].append(row)
-    uncovered = 0
-    skill_uncovered = 0
-    surplus = 0
+        by_shift[(row["day"], row["shift"])].append(row)
+
+    uncovered = skill_uncovered = surplus = 0
     for key, workload in actual.items():
-        needed = _target_staff_for_actual(workload)
-        assigned = by_key[key]
-        skilled_assigned = sum(1 for x in assigned if x["has_skill"])
-        skill_needed = int(math.ceil(workload * .25 / 5))
-        uncovered += max(0, needed - len(assigned))
-        skill_uncovered += max(0, skill_needed - skilled_assigned)
-        surplus += max(0, len(assigned) - needed)
-    overtime_shifts = 0
-    # Weekly 5 shifts per week allowance, for the evaluation window.
-    for emp_id, total in totals.items():
-        overtime_shifts += max(0, total - 5 * math.ceil(len(actual) / 21))
-    assigned_shifts = len(schedule)
+        required = int(math.ceil(workload / 6.0))
+        skilled_required = min(required, int(math.ceil(workload * 0.25 / 5.0)))
+        assigned = by_shift[key]
+        skilled_assigned = sum(int(row["has_skill"]) for row in assigned)
+        uncovered += max(0, required - len(assigned))
+        skill_uncovered += max(0, skilled_required - skilled_assigned)
+        surplus += max(0, len(assigned) - required)
+
+    days = sorted({day for day, _shift in actual})
+    overtime = 0
+    for employee in employees:
+        employee_id = employee["employee_id"]
+        employee_days = [row["day"] for row in schedule if row["employee_id"] == employee_id]
+        for week_start in range(days[0], days[-1] + 1, 7):
+            overtime += max(0, sum(week_start <= day < week_start + 7 for day in employee_days) - 5)
+    night_penalty_count = sum(
+        1 for row in schedule
+        if row["shift"] == "N" and next(
+            (employee for employee in employees if employee["employee_id"] == row["employee_id"]), {}
+        ).get("dislikes_nights")
+    )
     workload_range = max(totals.values(), default=0) - min(totals.values(), default=0)
     cost = (
-        assigned_shifts * 100
-        + overtime_shifts * 50
-        + (uncovered + skill_uncovered) * 400
-        + workload_range * fairness_weight
+        len(schedule) * 100 + overtime * 50 + (uncovered + skill_uncovered) * 400
+        + int(fairness_weight) * workload_range + 5 * night_penalty_count
     )
     return {
-        "cost": int(round(cost)),
-        "assigned_shifts": assigned_shifts,
-        "overtime_shifts": int(overtime_shifts),
-        "uncovered": int(uncovered),
-        "skilled_uncovered": int(skill_uncovered),
-        "surplus": int(surplus),
-        "workload_range": int(workload_range),
+        "cost": int(cost), "assigned_shifts": len(schedule), "overtime_shifts": int(overtime),
+        "uncovered": int(uncovered), "skilled_uncovered": int(skill_uncovered),
+        "surplus": int(surplus), "workload_range": int(workload_range),
         "jain_index": round(_jain(list(totals.values())), 4),
     }
