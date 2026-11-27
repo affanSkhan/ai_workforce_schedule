@@ -1,153 +1,129 @@
 from __future__ import annotations
 
-import json
-import os
 import threading
-from datetime import datetime, timedelta
 from typing import Any
 
-import numpy as np
 import pandas as pd
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
-from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_absolute_error, mean_squared_error
-from ortools.sat.python import cp_model
 
 from .simulation import (
-    generate_workload_history,
-    generate_employees,
-    forecast_models,
-    forecast_to_requirements,
-    schedule_window,
-    evaluate_schedule,
-    build_template_requirements,
-    make_window_data,
+    generate_workload_history, generate_employees, forecast_models,
+    forecast_to_requirements, build_template_requirements, make_window_data,
+    schedule_window, greedy_schedule, evaluate_schedule,
 )
 
 app = FastAPI(title="Workforce Intelligence", version="1.0.0")
 templates = Jinja2Templates(directory="app/templates")
-_lock = threading.Lock()
-CACHE: dict[str, Any] = {}
+_CACHE: dict[str, Any] = {}
+_LOCK = threading.Lock()
 
 
-def get_experiment() -> dict[str, Any]:
-    with _lock:
-        if "experiment" not in CACHE:
-            history = generate_workload_history(seed=2026, days=730)
-            employees = generate_employees(n=30, seed=7)
-            CACHE["experiment"] = {"history": history, "employees": employees}
-        return CACHE["experiment"]
+def base_data() -> dict[str, Any]:
+    with _LOCK:
+        if "history" not in _CACHE:
+            _CACHE["history"] = generate_workload_history(seed=2026, days=730)
+            _CACHE["employees"] = generate_employees(30, 7)
+            _CACHE["forecasts"], _CACHE["split"] = forecast_models(_CACHE["history"])
+    return _CACHE
 
 
 def run_experiment(
-    horizon: int = 14,
-    safety_margin: float = 0.5,
-    employees_count: int = 30,
-    absence_probability: float = 0.0,
-    fairness_weight: int = 10,
-    window_index: int = 0,
+    horizon: int = 14, safety_margin: float = 0.5, employees_count: int = 30,
+    absence_probability: float = 0.0, fairness_weight: int = 10, window_index: int = 0,
 ) -> dict[str, Any]:
-    data = get_experiment()
+    data = base_data()
     history = data["history"]
-    employees = data["employees"][: max(8, min(50, employees_count))]
-    models, split, feature_frame = forecast_models(history)
-    # The paper's four evaluation windows are anchored at test days 625, 639, 653, 667.
+    employees = generate_employees(max(8, min(40, employees_count)), 7)
+    horizon = 7 if horizon == 7 else 14
     start = 625 + (window_index % 4) * 14
-    start = min(start, len(history) - horizon - 1)
-    forecast = models["gradient_boosting"]["predictions"]
-    # Predict for the selected window from the chronological test forecast.
-    forecast_map = {}
-    for shift in ("M", "E", "N"):
-        for offset in range(horizon):
-            day = start + offset
-            key = (day, shift)
-            forecast_map[key] = float(forecast.get(key, history.loc[(history.day == day) & (history.shift == shift), "workload"].iloc[0]))
-    actual_window = make_window_data(history, start, horizon)
-    predicted = forecast_to_requirements(
-        forecast_map, employees, safety_margin=safety_margin
-    )
+    actual = make_window_data(history, start, horizon)
+
+    # Use the validation-selected model for the selected test window.
+    # Features contain only lagged observations and known calendar variables.
+    selected_name = data["split"]["selected_model"]
+    selected_model = data["forecasts"]["models"][selected_name]
+    feature_columns = [
+        "weekday", "shift_index", "is_holiday", "is_event",
+        "lag_7", "lag_14", "mean_7", "mean_28",
+    ]
+    window_rows = history[(history.day >= start) & (history.day < start + horizon)].copy()
+    predicted_values = selected_model.predict(window_rows[feature_columns].astype(float))
+    forecast_map = {
+        (int(row.day), row.shift): max(0.0, float(pred))
+        for row, pred in zip(window_rows.itertuples(), predicted_values)
+    }
+    predicted = forecast_to_requirements(forecast_map, safety_margin=safety_margin)
     template = build_template_requirements(history, start, horizon, safety_margin=safety_margin)
-    # Same hard constraints and objective for each strategy.
-    results = {}
-    for method, requirements in [
-        ("Rule-based", template),
-        ("OR-only", template),
-        ("AI + OR", predicted),
-    ]:
-        schedule, solver_info = schedule_window(
-            employees, requirements, method=method,
-            fairness_weight=fairness_weight, seed=1
-        )
-        results[method] = {
-            **evaluate_schedule(schedule, actual_window, employees, fairness_weight=fairness_weight),
-            "schedule": schedule,
-            "solver": solver_info,
+
+    strategies: dict[str, Any] = {}
+    greedy, greedy_info = greedy_schedule(employees, template)
+    strategies["Rule-based"] = {
+        **evaluate_schedule(greedy, actual, employees, fairness_weight),
+        "schedule": greedy, "solver": greedy_info,
+    }
+    for name, requirements in (("OR-only", template), ("AI + OR", predicted)):
+        schedule, info = schedule_window(employees, requirements, name, fairness_weight, seed=1)
+        strategies[name] = {
+            **evaluate_schedule(schedule, actual, employees, fairness_weight),
+            "schedule": schedule, "solver": info,
         }
-    # Optional simulated absenteeism is evaluated after constructing the roster.
+
     if absence_probability > 0:
+        import math
+        import numpy as np
         rng = np.random.default_rng(2031 + int(absence_probability * 1000))
-        for result in results.values():
-            survived = []
-            for row in result["schedule"]:
-                if rng.random() >= absence_probability:
-                    survived.append(row)
-            result["absence_uncovered"] = max(
-                0, sum(actual_window.values()) - len(survived)
-            )
+        for result in strategies.values():
+            survivors = [r for r in result["schedule"] if rng.random() >= absence_probability]
+            counts: dict[tuple[int, str], int] = {}
+            skill_counts: dict[tuple[int, str], int] = {}
+            for row in survivors:
+                key = (row["day"], row["shift"])
+                counts[key] = counts.get(key, 0) + 1
+                skill_counts[key] = skill_counts.get(key, 0) + int(row["has_skill"])
+            shortage = skill_shortage = 0
+            for key, workload in actual.items():
+                req = int(math.ceil(workload / 6.0))
+                skill_req = min(req, int(math.ceil(workload * .25 / 5.0)))
+                shortage += max(0, req - counts.get(key, 0))
+                skill_shortage += max(0, skill_req - skill_counts.get(key, 0))
+            result["absence_uncovered"] = shortage + skill_shortage
+
     return {
-        "history": history,
-        "models": models,
-        "split": split,
-        "start": start,
-        "horizon": horizon,
-        "requirements": predicted,
-        "template": template,
-        "actual": actual_window,
-        "results": results,
+        "history": history, "metrics": data["forecasts"]["metrics"], "split": data["split"],
+        "start": start, "horizon": horizon, "requirements": predicted,
+        "actual": actual, "results": strategies,
         "params": {
-            "safety_margin": safety_margin,
-            "employees_count": len(employees),
-            "absence_probability": absence_probability,
-            "fairness_weight": fairness_weight,
+            "horizon": horizon, "safety_margin": safety_margin, "employees_count": len(employees),
+            "absence_probability": absence_probability, "fairness_weight": fairness_weight,
             "window_index": window_index,
         },
     }
 
 
-def public_payload(result: dict[str, Any]) -> dict[str, Any]:
-    models = result["models"]
-    model_metrics = []
-    for name, obj in models.items():
-        model_metrics.append({
-            "name": name.replace("_", " ").title(),
-            **obj["metrics"],
-        })
+def to_payload(result: dict[str, Any]) -> dict[str, Any]:
+    metrics = [{"name": name, **values} for name, values in result["metrics"].items()]
     strategies = []
     for name, item in result["results"].items():
         strategies.append({
             "name": name,
-            "cost": item["cost"],
-            "assigned_shifts": item["assigned_shifts"],
-            "overtime_shifts": item["overtime_shifts"],
-            "uncovered": item["uncovered"],
-            "skilled_uncovered": item["skilled_uncovered"],
-            "surplus": item["surplus"],
-            "workload_range": item["workload_range"],
-            "jain_index": item["jain_index"],
+            **{key: item[key] for key in (
+                "cost", "assigned_shifts", "overtime_shifts", "uncovered", "skilled_uncovered",
+                "surplus", "workload_range", "jain_index",
+            )},
             "solver_status": item["solver"]["status"],
             "optimality_gap": item["solver"].get("gap"),
+            "absence_uncovered": item.get("absence_uncovered"),
         })
     return {
-        "forecast_metrics": model_metrics,
+        "forecast_metrics": metrics,
+        "selected_model": result["split"]["selected_model"],
+        "split": result["split"],
         "strategies": strategies,
         "schedule": result["results"]["AI + OR"]["schedule"],
         "requirements": [
-            {"day": day, "shift": shift, "required": req["required"],
-             "skilled_required": req["skilled_required"],
-             "forecast_workload": round(req["forecast_workload"], 2)}
+            {"day": day, "shift": shift, **req}
             for (day, shift), req in sorted(result["requirements"].items())
         ],
         "params": result["params"],
@@ -162,90 +138,55 @@ async def health():
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    return templates.TemplateResponse(
-        "index.html",
-        {"request": request, "initial": None, "error": None},
-    )
+    return templates.TemplateResponse("index.html", {"request": request, "initial": None, "error": None})
 
 
 @app.post("/run", response_class=HTMLResponse)
 async def run(
-    request: Request,
-    horizon: int = Form(14),
-    safety_margin: float = Form(0.5),
-    employees_count: int = Form(30),
-    absence_probability: float = Form(0.0),
-    fairness_weight: int = Form(10),
-    window_index: int = Form(0),
+    request: Request, horizon: int = Form(14), safety_margin: float = Form(.5),
+    employees_count: int = Form(30), absence_probability: float = Form(0),
+    fairness_weight: int = Form(10), window_index: int = Form(0),
 ):
     try:
-        experiment = run_experiment(
-            horizon=horizon,
-            safety_margin=safety_margin,
-            employees_count=employees_count,
-            absence_probability=absence_probability,
-            fairness_weight=fairness_weight,
-            window_index=window_index,
-        )
-        payload = public_payload(experiment)
-        return templates.TemplateResponse(
-            "index.html",
-            {"request": request, "initial": payload, "error": None},
-        )
+        payload = to_payload(run_experiment(
+            horizon, safety_margin, employees_count, absence_probability,
+            fairness_weight, window_index,
+        ))
+        return templates.TemplateResponse("index.html", {"request": request, "initial": payload, "error": None})
     except Exception as exc:
-        return templates.TemplateResponse(
-            "index.html",
-            {"request": request, "initial": None, "error": str(exc)},
-            status_code=400,
-        )
+        return templates.TemplateResponse("index.html", {"request": request, "initial": None, "error": str(exc)}, status_code=400)
 
 
 @app.get("/api/run")
 async def api_run(
-    horizon: int = 14,
-    safety_margin: float = 0.5,
-    employees_count: int = 30,
-    absence_probability: float = 0.0,
-    fairness_weight: int = 10,
-    window_index: int = 0,
+    horizon: int = 14, safety_margin: float = .5, employees_count: int = 30,
+    absence_probability: float = 0, fairness_weight: int = 10, window_index: int = 0,
 ):
     try:
-        result = run_experiment(
-            horizon=horizon,
-            safety_margin=safety_margin,
-            employees_count=employees_count,
-            absence_probability=absence_probability,
-            fairness_weight=fairness_weight,
-            window_index=window_index,
-        )
-        return JSONResponse(public_payload(result))
+        return JSONResponse(to_payload(run_experiment(
+            horizon, safety_margin, employees_count, absence_probability,
+            fairness_weight, window_index,
+        )))
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
+@app.get("/api/experiment-summary")
+async def experiment_summary():
+    data = base_data()
+    return {
+        "days": 730, "shifts_per_day": 3, "observations": len(data["history"]),
+        "employees": 30, "seed": 2026, "synthetic": True,
+        "train_days": "28-519", "validation_days": "520-624", "test_days": "625-729",
+        "selected_model": data["split"]["selected_model"],
+    }
+
+
 @app.get("/api/history")
 async def api_history():
-    data = get_experiment()
-    return JSONResponse(data["history"].to_dict(orient="records"))
+    return JSONResponse(base_data()["history"].to_dict(orient="records"))
 
 
 @app.get("/api/employees")
 async def api_employees():
-    return JSONResponse(get_experiment()["employees"])
-
-
-@app.get("/api/experiment-summary")
-async def experiment_summary():
-    data = get_experiment()
-    history = data["history"]
-    return {
-        "days": int(history.day.max() + 1),
-        "shifts_per_day": 3,
-        "observations": int(len(history)),
-        "employees": len(data["employees"]),
-        "seed": 2026,
-        "synthetic": True,
-        "train_days": [28, 519],
-        "validation_days": [520, 624],
-        "test_days": [625, 729],
-    }
+    return JSONResponse(base_data()["employees"])
